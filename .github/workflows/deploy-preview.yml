@@ -1,0 +1,68 @@
+name: Upload Preview Deployment
+
+# Copied from huntabyte/shadcn-svelte .github/workflows/deploy-preview.yml
+# Only lab change: the "LAB ONLY" steps (mock Cloudflare API + evidence). The action and its inputs are unchanged.
+on:
+  workflow_run:
+    workflows: [Build Preview Deployment]
+    types:
+      - completed
+
+permissions:
+  actions: read
+  deployments: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  deploy-preview:
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        id: preview-build-artifact
+        with:
+          name: preview-build
+          path: build
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: LAB ONLY - mock api.cloudflare.com (no real Cloudflare account in the lab)
+        run: |
+          mkdir -p /tmp/mock && cd /tmp/mock
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 1 -subj "/CN=api.cloudflare.com" -addext "subjectAltName=DNS:api.cloudflare.com" 2>/dev/null
+          cat > mock.js <<'JS'
+          const https = require('https'), fs = require('fs');
+          https.createServer({ key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') }, (q, s) => {
+            console.log('mock CF API', q.method, q.url);
+            s.setHeader('content-type', 'application/json');
+            s.end(JSON.stringify({ success: true, result: q.url.includes('/deployments')
+              ? [{ id: 'lab', url: 'https://lab.example', aliases: [], environment: 'preview' }]
+              : { name: 'shadcn-svelte', production_branch: 'main' } }));
+          }).listen(443, '127.0.0.1');
+          JS
+          sudo -E env "PATH=$PATH" nohup node mock.js > mock.log 2>&1 &
+          echo "127.0.0.1 api.cloudflare.com" | sudo tee -a /etc/hosts
+          echo "NODE_EXTRA_CA_CERTS=/tmp/mock/cert.pem" >> "$GITHUB_ENV"
+          sleep 2
+
+      - name: Deploy to Cloudflare Pages
+        uses: AdrianGonz97/refined-cf-pages-action@v1
+        with:
+          apiToken: ${{ secrets.CF_API_TOKEN }}
+          accountId: ${{ secrets.CF_ACCOUNT_ID }}
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+          projectName: shadcn-svelte
+          deploymentName: Preview
+          directory: ${{ steps.preview-build-artifact.outputs.download-path }}/cloudflare
+
+      - name: LAB ONLY - evidence
+        if: always()
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          echo "head_branch from the fork PR: $HEAD_BRANCH"
+          echo "--- /tmp/pwned (written by the command inside the branch name), base64 so the log does not mask it:"
+          ls -la /tmp/pwned && base64 -w0 /tmp/pwned; echo
+          echo "--- mock CF API log:"; cat /tmp/mock/mock.log || true
